@@ -1,0 +1,1984 @@
+var web_module = document.currentScript.getAttribute("web_module"); //seconds
+//alert(web_module);
+var PB_MASTER_TIMEOUT = 30000;
+var PB_HOME_TIMEOUT = 90000;
+var PB_MASTER_RETRIES = 2;
+var PB_SHOW_NETWORK_TOAST = localStorage.getItem("pb_show_network_toast") === "1";
+
+// ── Configurable Cache TTL (milliseconds) ────────────────────────────────────
+// Nav data rarely changes — cache for 2 hours
+var PB_NAV_CACHE_TTL = 2 * 60 * 60 * 1000;
+// Home content — 35 minutes as configured
+var PB_HOME_CACHE_TTL = 35 * 60 * 1000;
+// Legacy master content — 35 minutes
+var PB_MASTER_CACHE_TTL = 35 * 60 * 1000;
+
+// ── ETag storage (in-memory per session) ──────────────────────────────────────
+var _pbEtagStore = {};
+
+// ── Network toast ─────────────────────────────────────────────────────────────
+(function () {
+  var _toastEl = null;
+  var _toastTimer = null;
+
+  window.showNetworkToast = function (msg, type, duration) {
+    if (!PB_SHOW_NETWORK_TOAST) return;
+    type = type || 'warning'; // 'warning' | 'error' | 'success'
+    duration = (duration === undefined) ? 4000 : duration;
+
+    if (!_toastEl) {
+      _toastEl = document.createElement('div');
+      _toastEl.id = 'network-toast';
+      _toastEl.style.cssText = [
+        'position:fixed', 'bottom:24px', 'left:50%', 'transform:translateX(-50%)',
+        'padding:10px 22px', 'border-radius:6px', 'font-size:14px',
+        'color:#fff', 'z-index:99999', 'pointer-events:none',
+        'transition:opacity 0.3s', 'opacity:0', 'white-space:nowrap'
+      ].join(';');
+      document.body.appendChild(_toastEl);
+    }
+
+    var bg = type === 'error' ? '#d9534f' : type === 'success' ? '#5cb85c' : '#f0a500';
+    _toastEl.style.background = bg;
+    _toastEl.textContent = msg;
+    _toastEl.style.opacity = '1';
+
+    clearTimeout(_toastTimer);
+    if (duration > 0) {
+      _toastTimer = setTimeout(function () {
+        if (_toastEl) _toastEl.style.opacity = '0';
+      }, duration);
+    }
+  };
+
+  window.hideNetworkToast = function () {
+    if (_toastEl) _toastEl.style.opacity = '0';
+    clearTimeout(_toastTimer);
+  };
+}());
+
+async function ajaxWithRetry(options, retries) {
+  retries = (retries === undefined) ? 6 : retries;
+  for (var i = 0; i <= retries; i++) {
+    try {
+      var result = await $.ajax(options);
+      hideNetworkToast();
+      return result;
+    } catch (err) {
+      var retryable = err && (
+        err.readyState === 0 ||
+        err.statusText === 'abort' ||
+        err.statusText === 'canceled' ||
+        err.statusText === 'cancel' ||
+        err.statusText === 'error' ||
+        err.statusText === 'timeout'
+      );
+      if (retryable && i < retries) {
+        var delay = 500 * Math.pow(2, i); // 500ms → 1000ms → 2000ms
+        showNetworkToast('Slow connection, retrying… (' + (i + 1) + '/' + retries + ')', 'warning', delay + 200);
+        await new Promise(function(r) { setTimeout(r, delay); });
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function getShortsData(key = "0", limit = 100) {
+  const cacheKey = "shortsData-" + key;
+  var shorts = [];
+  try {
+    var cache_data = await fetchCacheData(cacheKey);
+    if (cache_data && cache_data.data) {
+      let time = Date.now();
+      if (time > cache_data.cacheExpiration) {
+        // Cache expired — must fetch fresh (unavoidable wait)
+        await removeCacheData(cacheKey, "all");
+        shorts = await fetchShorts(cacheKey, limit);
+      } else {
+        // Cache valid — return it immediately so rendering isn't blocked.
+        // If we need more items, top up the cache in the background.
+        shorts = cache_data;
+        if (cache_data.totalCount < limit) {
+          // Fire-and-forget: don't await, don't block the for-loop
+          fetchShorts(cacheKey, limit, cache_data);
+        }
+      }
+    } else {
+      // No cache at all — must wait for network (first visit)
+      shorts = await fetchShorts(cacheKey, limit);
+    }
+  } catch (err) {
+    shorts = await fetchShorts(cacheKey, limit);
+  }
+  if (shorts.data) {
+    shorts.data = shuffleArray(shorts.data);
+  }
+  return shorts;
+}
+
+function shuffleArray(array, chunkSize = 10) {
+  function shuffleChunk(chunk) {
+    for (let i = chunk.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [chunk[i], chunk[j]] = [chunk[j], chunk[i]];
+    }
+    return chunk;
+  }
+
+  for (let i = 0; i < array.length; i += chunkSize) {
+    const chunk = array.slice(i, i + chunkSize);
+    const shuffledChunk = shuffleChunk(chunk);
+    array.splice(i, chunkSize, ...shuffledChunk);
+  }
+
+  return array;
+}
+
+async function fetchShorts(key, limit = 100, cache_data = null) {
+  let timestamp = cache_data?.last_updated || "0000000000";
+  var limit = cache_data?.totalData - limit || limit;
+  var feedType = localStorage.getItem("feedType") ?? "0";
+  let page =
+    Math.ceil(cache_data?.totalCount / cache_data?.itemsPerPage) + 1 || 1;
+  try {
+    const response = await ajaxWithRetry({
+      url: `${base_url}web/home/getShorts`,
+      type: "post",
+      data: { page, limit, feedType },
+      timeout: 10000,
+    });
+    const res = JSON.parse(response);
+    if (cache_data && cache_data.data) {
+      if (res.status) {
+        await shortDataCacheUpdate(cache_data, res.data);
+        var cachedData = {
+          data: cache_data.data,
+          totalCount: cache_data.totalCount + res.totalCount,
+          itemsPerPage: res.itemsPerPage,
+          stillDataRemains: res.stillDataRemains,
+          cacheExpiration: 0,
+        };
+        await putShortsCache(cachedData, key);
+      } else {
+        var cachedData = cache_data;
+        cachedData.stillDataRemains = false;
+        await putShortsCache(cachedData, key);
+      }
+      return cachedData;
+    } else if (res.status) {
+      var cachedData = {
+        data: res.data,
+        totalCount: res.totalCount,
+        itemsPerPage: res.itemsPerPage,
+        stillDataRemains: res.stillDataRemains,
+        cacheExpiration: 0,
+      };
+      await putShortsCache(cachedData, key);
+      return cachedData;
+    } else {
+      return [];
+    }
+  } catch (error) {
+    console.warn("Error fetching watching details:", error);
+  }
+  return "";
+}
+
+async function putShortsCache(data, key, cacheTime = 2 * 60 * 60 * 1000) {
+  try {
+    const cache = await caches.open("appCache");
+    var cacheExpirationTime = Date.now() + cacheTime;
+    data.cacheExpiration = cacheExpirationTime;
+    var newkey = base_url + key;
+    await cache.put(newkey, new Response(JSON.stringify(data)));
+  } catch (error) {
+    console.warn("Error updating cache:", error);
+  }
+}
+
+async function shortDataCacheUpdate(cache_data, newData) {
+  if (!newData) return;
+  // Cap shorts cache to prevent unbounded memory growth
+  var maxShortsCache = 500;
+  let new_key = Object.keys(cache_data.data).length;
+  if (new_key >= maxShortsCache) return;
+  newData.forEach((items) => {
+    if (new_key >= maxShortsCache) return;
+    cache_data.data[new_key] = items;
+    new_key += 1;
+  });
+}
+
+async function manageContWatchlist(key) {
+  fetchCacheData(key).then(async (cache_data) => {
+    if (cache_data.data) {
+      let time = Date.now();
+      if (time > cache_data.cacheExpiration) {
+        await removeCacheData(key, "all");
+        cache_data = null;
+      }
+    }
+    await fetchWatchingDetailsAndUpdateCache(null, cache_data);
+  });
+}
+
+async function manageWatchlist(key) {
+  fetchCacheData(key).then((cache_data) => {
+    if (cache_data.data) {
+      let time = Date.now();
+      if (time > cache_data.cacheExpiration) {
+        removeCacheData(key, "all");
+        cache_data = null;
+      }
+    }
+    fetchWatchListAndUpdateCache(null, cache_data);
+  });
+}
+
+async function manageRatings(key) {
+  fetchCacheData(key).then((cache_data) => {
+    if (cache_data.data) {
+      let time = Date.now();
+      if (time > cache_data.cacheExpiration) {
+        removeCacheData(key, "all");
+        cache_data = null;
+      }
+    }
+    fetchRatingListAndUpdateCache(null, cache_data);
+  });
+}
+
+async function manageFavourites(key, type = 2) {
+  fetchCacheData(key).then((cache_data) => {
+    if (cache_data.data) {
+      let time = Date.now();
+      if (time > cache_data.cacheExpiration) {
+        removeCacheData(key, "all");
+        cache_data = null;
+      }
+    }
+    fetchFavouritesAndUpdateCache(null, cache_data, type);
+  });
+}
+
+async function pullCache(id, data = null) {
+  if (id) {
+    var contWatchKey = id + "-continueWatching";
+    var watchKey = id + "-watchList";
+    var ratingKey = id + "-ratings";
+    var favKey0 = id + "-0favourites";
+    var favKey1 = id + "-1favourites";
+    await Promise.all([
+      // manageContWatchlist(contWatchKey),
+      manageWatchlist(watchKey),
+      manageRatings(ratingKey),
+      manageFavourites(favKey0, 2),
+      manageFavourites(favKey1, 1),
+    ])
+      .then((results) => {
+        if (data != null && data.url) {
+          window.location.href = data.url;
+        }
+      })
+      .catch((error) => {
+        if (data != null && data.url) {
+          window.location.href = data.url;
+        }
+        console.warn("Error:", error);
+      });
+  }
+}
+
+async function fetchWatchingDetailsAndUpdateCache(
+  redirectToUrl,
+  cache_data = null
+) {
+  const timestamp = cache_data?.last_updated || "0000000000";
+
+  try {
+    const response = await ajaxWithRetry({
+      url: `${base_url}web/login_register/get_watching_details`,
+      type: "post",
+      data: { timestamp },
+    });
+
+    const res = JSON.parse(response);
+    const last_updated =
+      res.last_updated > 0 ? res.last_updated : cache_data?.last_updated;
+    if (cache_data.data) {
+      await handleCacheDataUpdate(cache_data, res.data);
+      watchingData = cache_data.data;
+      watchingData = reduce_object(watchingData);
+      await put_cache(watchingData, res.key, redirectToUrl, last_updated);
+    } else {
+      watchingData = res.data;
+      watchingData = reduce_object(watchingData);
+      await put_cache(watchingData, res.key, redirectToUrl, last_updated);
+    }
+  } catch (error) {
+    console.warn("Error fetching watching details:", error);
+  }
+}
+
+async function handleCacheDataUpdate(cache_data, newData) {
+  if (!newData) return;
+
+  let new_key = Object.keys(cache_data.data).length;
+
+  newData.forEach((item) => {
+    const exists = cache_data.data.some(
+      (c_item) => Number(item.video_id) == Number(c_item.video_id)
+    );
+    if (!exists) {
+      cache_data.data[new_key] = {
+        id: item.id,
+        is_deleted: item.is_deleted ?? 0,
+        is_synced: 1,
+        paused_at: item.paused_at,
+        poster_url: item.poster_url,
+        show_id: item.show_id,
+        last_updated: item.last_updated,
+        title: item.title,
+        video_duration: item.video_duration,
+        video_id: item.video_id,
+        encrypted_id: item.encrypted_id,
+        updated_at: item.updated_at ?? Date.now(),
+      };
+      new_key += 1;
+    }
+  });
+}
+
+function reduce_object(watchData = []) {
+  let filteredData = [];
+  if (watchData && watchData.length) {
+    filteredData = Object.values(
+      watchData.reduce((acc, obj) => {
+        const { show_id, video_id, is_deleted } = obj;
+
+        if (is_deleted === 0) {
+          // If the show_id is not in accumulator or current video_id is greater, update it
+          if (!acc[show_id] || acc[show_id].video_id < video_id) {
+            acc[show_id] = obj;
+          }
+        }
+
+        return acc;
+      }, {})
+    );
+  }
+
+  return filteredData;
+}
+
+async function fetchWatchListAndUpdateCache(redirectToUrl, cache_data = null) {
+  const timestamp = cache_data?.last_updated || "0000000000";
+
+  try {
+    const response = await ajaxWithRetry({
+      url: `${base_url}web/login_register/get_watchlist`,
+      type: "post",
+      data: { timestamp },
+    });
+
+    const res = JSON.parse(response);
+    const last_updated =
+      res.last_updated > 0 ? res.last_updated : cache_data?.last_updated;
+
+    if (cache_data?.data) {
+      updateCacheData(cache_data, res.data);
+      await put_cache(cache_data.data, res.key, redirectToUrl, last_updated);
+    } else {
+      await put_cache(res.data, res.key, redirectToUrl, last_updated);
+    }
+  } catch (error) {
+    console.warn("Error fetching watchlist:", error);
+  }
+}
+
+function updateCacheData(cache_data, newData) {
+  if (!newData) return;
+
+  let new_key = Object.keys(cache_data.data).length;
+
+  newData.forEach((item) => {
+    const exists = cache_data.data.some(
+      (c_item) => Number(item.video_id) == Number(c_item.video_id)
+    );
+    if (!exists) {
+      cache_data.data[new_key] = {
+        id: item.id,
+        show_id: item.show_id,
+        enc_show_id: item.enc_show_id,
+        media_type: item.media_type,
+        category_type: item.category_type ?? 0,
+        title: item.title,
+        poster_url: item.poster_url,
+        thumbnail_url: item.thumbnail_url,
+        description: item.description,
+        last_updated: item.last_updated,
+        updated_at: item.updated_at ?? Date.now(),
+        is_deleted: 0,
+        is_synced: 1,
+      };
+      new_key += 1;
+    }
+  });
+}
+
+var homeDataCount = 1;
+function getHomeRequestContext() {
+  var viewType = localStorage.getItem("view_type") ?? "0";
+  var feedType = localStorage.getItem("feedType") ?? "0";
+  var tagId = localStorage.getItem("tag_id") ?? "0";
+  var playlistId = localStorage.getItem("playlist_id") ?? "";
+
+  return {
+    viewType: String(viewType),
+    feedType: String(feedType),
+    tagId: String(tagId),
+    playlistId: playlistId === null || playlistId === "null" || playlistId === "undefined" ? "" : String(playlistId)
+  };
+}
+
+function getHomeContentCacheKeyFrom(context) {
+  context = context || getHomeRequestContext();
+  var tag = context.viewType == "1" ? context.tagId : context.feedType;
+  var key = "homeContent-" + context.viewType + "-" + tag;
+  if (context.viewType == "1") {
+    key += "-" + (context.playlistId || "0");
+  }
+  return key;
+}
+
+function getHomeContentCacheKey() {
+  return getHomeContentCacheKeyFrom(getHomeRequestContext());
+}
+
+function isCurrentHomeRequestContext(context) {
+  if (!context) return true;
+  var current = getHomeRequestContext();
+  return current.viewType === context.viewType &&
+    current.feedType === context.feedType &&
+    current.tagId === context.tagId &&
+    current.playlistId === context.playlistId;
+}
+
+function getMasterNavCacheKey() {
+  return "masterNav";
+}
+
+function getCacheExpiry(cacheData) {
+  return cacheData && cacheData.cacheExpiration ? cacheData.cacheExpiration : 0;
+}
+
+function getHomeContentItemCount(homeData) {
+  if (Array.isArray(homeData)) {
+    return homeData.reduce(function(total, item) {
+      if (!item || typeof item !== "object") return total;
+      if (Array.isArray(item.list)) return total + item.list.length;
+      return total + 1;
+    }, 0);
+  }
+  if (homeData && Array.isArray(homeData.data)) {
+    return getHomeContentItemCount(homeData.data);
+  }
+  if (homeData && Array.isArray(homeData.home_data)) {
+    return getHomeContentItemCount(homeData.home_data);
+  }
+  return 0;
+}
+
+async function getPartialMasterContentCache(context) {
+  try {
+    var navCache = await fetchCacheData(getMasterNavCacheKey());
+    var homeCache = await fetchCacheData(getHomeContentCacheKeyFrom(context));
+    if (navCache && navCache.data && homeCache && homeCache.data && getHomeContentItemCount(homeCache.data) > 0) {
+      return {
+        data: {
+          nav_banner: navCache.data,
+          home_data: homeCache.data
+        },
+        cacheExpiration: Math.min(getCacheExpiry(navCache), getCacheExpiry(homeCache))
+      };
+    }
+  } catch (error) {
+    console.warn("Partial master cache unavailable:", error);
+  }
+  return null;
+}
+
+async function getMasterContentCacheData(context) {
+  context = context || getHomeRequestContext();
+  var partialCache = await getPartialMasterContentCache(context);
+  if (partialCache && partialCache.data) {
+    return partialCache;
+  }
+
+  if (context.viewType == "1") {
+    return null;
+  }
+
+  var legacyKey = "masterContent-" + (context.feedType || "0");
+  return await fetchCacheData(legacyKey);
+}
+
+async function fetchMasterContentAndUpdateCache(
+  redirectToUrl,
+  cache_data = null,
+  update_homecontent = null,
+  return_data = null
+) {
+  window.pbHomeContentLoadFailed = false;
+  const timestamp = "0000000000";
+  const cacheTime = PB_HOME_CACHE_TTL;
+  var requestContext = getHomeRequestContext();
+  var homeContentCacheKey = getHomeContentCacheKeyFrom(requestContext);
+  var legacyMasterKey = "masterContent-" + (requestContext.feedType || "0");
+  var view_type = requestContext.viewType;
+
+  function deferNonCriticalTask(task, delay) {
+    delay = delay === undefined ? 250 : delay;
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(function () { task(); }, { timeout: delay * 4 });
+      return;
+    }
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(function () {
+        setTimeout(task, delay);
+      });
+      return;
+    }
+    setTimeout(task, delay);
+  }
+
+  // get current path
+  const currentUrl = window.location.href;
+  var urlObj = new URL(currentUrl);
+  var pathname = urlObj.pathname;
+  var lastSegment = pathname.split("/").filter(Boolean).pop();
+  try {
+    // if (window.location.href == base_url) {
+    //   shimmer('show');
+    // }
+    var navbar = null, parsedRes = null, navbarRenderedEarly = false;
+    function applyNavbarData(navBanner) {
+      if (!navBanner || !navBanner.data) return false;
+
+      putCache(navBanner, getMasterNavCacheKey(), null, 0, PB_NAV_CACHE_TTL);
+      let categories = localStorage.getItem("categories") || sessionStorage.getItem("categories");
+      let app_link = localStorage.getItem("app_link");
+      if (!categories) {
+        categories = navBanner.data.categories;
+        localStorage.setItem("categories", JSON.stringify(categories));
+        sessionStorage.setItem("categories", JSON.stringify(categories));
+      }
+      if (!app_link && navBanner.data.app_link) {
+        localStorage.setItem("app_link", JSON.stringify(navBanner.data.app_link));
+      }
+      if (isCurrentHomeRequestContext(requestContext) && update_homecontent === null && typeof navbar_data === "function") {
+        navbar_data(navBanner.data.categories, navBanner.data);
+        navbarRenderedEarly = true;
+        checkBanner();
+      }
+      return true;
+    }
+
+    async function getNavbarData() {
+      var navCache = await fetchCacheData(getMasterNavCacheKey());
+      if (navCache && navCache.data && navCache.data.data) {
+        if (isCurrentHomeRequestContext(requestContext) && update_homecontent === null && typeof navbar_data === "function" && !navbarRenderedEarly) {
+          navbar_data(navCache.data.data.categories, navCache.data.data);
+          navbarRenderedEarly = true;
+        }
+        return { nav_banner: navCache.data };
+      }
+
+      var resp0 = await fetchMasterContent(timestamp);
+      if (!resp0) {
+        // 304 Not Modified or empty response — try using existing nav cache
+        if (navCache && navCache.data) {
+          return { nav_banner: navCache.data };
+        }
+        return null;
+      }
+      var parsedNavbar = JSON.parse(resp0);
+      if (parsedNavbar && parsedNavbar.nav_banner) {
+        applyNavbarData(parsedNavbar.nav_banner);
+      }
+      return parsedNavbar;
+    }
+
+    if (update_homecontent === null) {
+      var partialCachedData = await getPartialMasterContentCache(requestContext);
+      if (partialCachedData && partialCachedData.data) {
+        if (isCurrentHomeRequestContext(requestContext) && partialCachedData.data.nav_banner && partialCachedData.data.nav_banner.data && typeof navbar_data === "function") {
+          navbar_data(partialCachedData.data.nav_banner.data.categories, partialCachedData.data.nav_banner.data);
+          navbarRenderedEarly = true;
+        }
+        if (isCurrentHomeRequestContext(requestContext) && partialCachedData.data.home_data && typeof renderTrendingSections === "function") {
+          if (!window._pbTrendingRendered) {
+            window._pbTrendingRendered = true;
+            renderTrendingSections(partialCachedData.data.home_data);
+          }
+        }
+      }
+    }
+
+    if (view_type == 0) {
+      const masterPromise = getNavbarData();
+      const homePromise = fetchMasterContent_home(timestamp, requestContext).then(function (resp1) {
+        // ETag 304 — content not modified, reuse existing cache
+        if (resp1 === '__PB_NOT_MODIFIED__') {
+          // Extend existing cache expiration (write-through: keep existing, just refresh TTL)
+          return fetchCacheData(homeContentCacheKey).then(function(existingCache) {
+            if (existingCache && existingCache.data) {
+              // Refresh the expiration without re-fetching
+              putCache(existingCache.data, homeContentCacheKey, null, 0, cacheTime);
+              var homeData = existingCache.data.home_data || existingCache.data;
+              return { home_data: homeData, _notModified: true };
+            }
+            return { home_data: [], _emptyResponse: true };
+          });
+        }
+        if (!resp1) return null;
+        var parsedHome = JSON.parse(resp1);
+        if (!parsedHome || parsedHome.status === false) {
+          return { home_data: [], _emptyResponse: true };
+        }
+        // home_data can be an object with status:false or an empty array
+        var homeData = parsedHome.home_data;
+        if (!homeData) {
+          return { home_data: [], _emptyResponse: true };
+        }
+        // API returns home_data as {status: false, data: []} when no content
+        if (typeof homeData === 'object' && !Array.isArray(homeData) && homeData.status === false) {
+          return { home_data: [], _emptyResponse: true };
+        }
+        if (Array.isArray(homeData) && homeData.length === 0) {
+          return { home_data: [], _emptyResponse: true };
+        }
+        // Write-through: overwrite cache only on successful new data
+        if (parsedHome && parsedHome.home_data) {
+          putCache(parsedHome.home_data, homeContentCacheKey, null, 0, cacheTime);
+        }
+        return parsedHome;
+      });
+
+      const [navbarResult, homeResult] = await Promise.allSettled([masterPromise, homePromise]);
+      if (navbarResult.status === "fulfilled" && homeResult.status === "fulfilled" && navbarResult.value && homeResult.value) {
+        navbar = navbarResult.value;
+        var homedata = homeResult.value;
+        parsedRes = { home_data: homedata.home_data, nav_banner: navbar.nav_banner };
+        if (homedata._emptyResponse) {
+          parsedRes._emptyResponse = true;
+        }
+      } else {
+        throw new Error('Failed to load master content');
+      }
+    } else {
+      const masterPromise = getNavbarData();
+      const flatListPromise = fetchFlatList(1, requestContext).then(function (resp1) {
+        if (!resp1) return null;
+        var parsedHome = JSON.parse(resp1);
+        if (!parsedHome || parsedHome.status === false) {
+          return { data: [], _emptyResponse: true };
+        }
+        var respData = parsedHome.data;
+        if (!respData) {
+          return { data: [], _emptyResponse: true };
+        }
+        // API returns data as {status: false, data: []} when no content
+        if (typeof respData === 'object' && !Array.isArray(respData) && respData.status === false) {
+          return { data: [], _emptyResponse: true };
+        }
+        if (Array.isArray(respData) && respData.length === 0) {
+          return { data: [], _emptyResponse: true };
+        }
+        if (parsedHome && parsedHome.data) {
+          var flatCacheData = {
+            home_data: parsedHome.data,
+            total_count: parsedHome.total_count ?? parsedHome.totalCount ?? parsedHome.data.length,
+            items_per_page: parsedHome.items_per_page ?? parsedHome.itemsPerPage ?? parsedHome.data.length
+          };
+          putCache(flatCacheData, homeContentCacheKey, null, 0, cacheTime);
+        }
+        return parsedHome;
+      });
+
+      const [navbarResult, homeResult] = await Promise.allSettled([masterPromise, flatListPromise]);
+      if (navbarResult.status === "fulfilled" && homeResult.status === "fulfilled" && navbarResult.value && homeResult.value) {
+        navbar = navbarResult.value;
+        var homedata = homeResult.value;
+        parsedRes = { home_data: homedata.data, nav_banner: navbar.nav_banner };
+        if (homedata._emptyResponse) {
+          parsedRes._emptyResponse = true;
+        }
+      } else {
+        throw new Error('Failed to load master content');
+      }
+    }
+
+    if (!parsedRes || !navbar) {
+      throw new Error('No data received');
+    }
+
+    if (!isCurrentHomeRequestContext(requestContext)) {
+      return null;
+    }
+
+    if (shouldRetryFetch(parsedRes)) {
+      homeDataCount += 1;
+      fetchMasterContentAndUpdateCache(null, null);
+      return;
+    }
+
+    // If API explicitly returned no data for this tag, return empty response
+    // so the caller can show the no-data screen
+    if (parsedRes._emptyResponse) {
+      window.pbHomeContentLoadFailed = false;
+      var emptyWrappedRes = { data: parsedRes, cacheExpiration: 0, _emptyResponse: true };
+      if (update_homecontent === null && navbar && navbar.nav_banner && navbar.nav_banner.data) {
+        if (!navbarRenderedEarly && typeof navbar_data === "function") {
+          navbar_data(navbar.nav_banner.data.categories, navbar.nav_banner.data);
+        }
+      }
+      shimmer('hide');
+      return emptyWrappedRes;
+    }
+
+    if (navbar.nav_banner && navbar.nav_banner.data && navbar.nav_banner.data.hasOwnProperty("subscription")) {
+      let subscription_plan_exists = navbar.nav_banner.data.subscription;
+      //console.log("subscription_plan_exists2",subscription_plan_exists);
+      localStorage.setItem("pb_subs", subscription_plan_exists);
+      var _is_upgrade = window.userData && window.userData.is_upgrade === "YES";
+      if (subscription_plan_exists == 0) {
+        $(".suscribe_now_btn").addClass("d-none");
+        $(".border_lines_user").addClass("d-none");
+        $("#nav-year-tab").addClass("d-none");
+        $(".sub_heading_dt").addClass("d-none");
+      } else {
+        if (_is_upgrade) {
+          $(".suscribe_now_btn.u_subs").removeClass("d-none");
+          $(".suscribe_now_btn.subs").addClass("d-none");
+        } else if (window.userData && window.userData.isSubscribe == 1) {
+          $(".suscribe_now_btn").addClass("d-none");
+        }
+        $(".border_lines_user").removeClass("d-none");
+        $("#nav-year-tab").removeClass("d-none");
+        $(".sub_heading_dt").removeClass("d-none");
+      }
+    }
+
+    // Wrap parsedRes to match the format returned by fetchCacheData
+    // so all downstream code (navbar_data, renderContent, etc.) works identically.
+    var wrappedRes = { data: parsedRes, cacheExpiration: Date.now() + cacheTime };
+
+    // Fire cache write in background — don't block rendering on IndexedDB write latency
+    if (requestContext.viewType != "1") {
+      putCache(parsedRes, legacyMasterKey, null, 0, cacheTime);
+    }
+
+    // Store playlist_type_id == 4 (trending) items separately under 'top-trending' key
+    var homeArr = Array.isArray(parsedRes.home_data)
+      ? parsedRes.home_data
+      : (parsedRes.home_data && Array.isArray(parsedRes.home_data.data) ? parsedRes.home_data.data : []);
+    var trendingItems = homeArr.filter(function(item) { return item.playlist_type_id == 4; });
+    if (trendingItems.length > 0) {
+      putCache(trendingItems, 'top-trending', null, 0, cacheTime);
+    }
+
+    // Fire watchlist sync in background — don't block rendering
+    if (update_homecontent === null) {
+      deferNonCriticalTask(function () {
+        if (typeof updateHomeContent === "function") {
+          updateHomeContent(0);
+        }
+      }, 400);
+    }
+
+    // No need to fetchCacheData — we already have the data in wrappedRes
+
+    if (update_homecontent === null && !navbarRenderedEarly) {
+      navbar_data(
+        wrappedRes.data.nav_banner.data.categories,
+        wrappedRes.data.nav_banner.data
+      );
+      checkBanner();
+    }
+    // Always return wrappedRes — caller handles rendering via handleCachedData
+    return wrappedRes;
+  } catch (err) {
+    window.pbHomeContentLoadFailed = true;
+    var isNetworkErr = err && (err.readyState === 0 || err.statusText === 'error' || err.statusText === 'timeout' || err.statusText === 'abort');
+    if (isNetworkErr) {
+      showNetworkToast('No internet connection. Please check your network.', 'error', 0);
+    }
+    // Fall back to stale cached data so the page is not left empty
+    try {
+      if (requestContext.viewType != "1") {
+        var fallbackKey = legacyMasterKey;
+        var fallbackCache = await caches.open('appCache');
+        var fallbackResponse = await fallbackCache.match(base_url + fallbackKey);
+        if (fallbackResponse) {
+          var fallbackData = await fallbackResponse.json();
+          if (fallbackData && fallbackData.data) {
+            if (isCurrentHomeRequestContext(requestContext) && typeof navbar_data === 'function' && fallbackData.data.nav_banner) {
+              navbar_data(fallbackData.data.nav_banner.data.categories, fallbackData.data.nav_banner.data);
+            }
+            if (isCurrentHomeRequestContext(requestContext) && typeof renderTrendingSections === 'function' && fallbackData.data.home_data) {
+              renderTrendingSections(fallbackData.data.home_data);
+            }
+            return fallbackData;
+          }
+        }
+      }
+      var partialFallbackData = await getPartialMasterContentCache(requestContext);
+      if (partialFallbackData && partialFallbackData.data) {
+        if (isCurrentHomeRequestContext(requestContext) && typeof navbar_data === 'function' && partialFallbackData.data.nav_banner) {
+          navbar_data(partialFallbackData.data.nav_banner.data.categories, partialFallbackData.data.nav_banner.data);
+        }
+        if (isCurrentHomeRequestContext(requestContext) && typeof renderTrendingSections === 'function' && partialFallbackData.data.home_data) {
+          renderTrendingSections(partialFallbackData.data.home_data);
+        }
+        return partialFallbackData;
+      }
+    } catch (cacheErr) { /* no cache available */ }
+    if (isCurrentHomeRequestContext(requestContext)) {
+      shimmer('hide');
+    }
+  }
+}
+
+function fetchMasterContent(timestamp) {
+  var etagKey = 'ajax_data_nav';
+  var headers = {};
+  if (_pbEtagStore[etagKey]) {
+    headers['If-None-Match'] = _pbEtagStore[etagKey];
+  }
+  return (async function() {
+    for (var i = 0; i <= PB_MASTER_RETRIES; i++) {
+      try {
+        var result = await new Promise(function(resolve, reject) {
+          $.ajax({
+            url: `${base_url}web/home/ajax_data`,
+            type: "post",
+            data: { timestamp },
+            timeout: PB_MASTER_TIMEOUT,
+            headers: headers,
+            dataType: "text",
+            success: function(data, textStatus, jqXHR) {
+              var newEtag = jqXHR.getResponseHeader('ETag');
+              if (newEtag) {
+                _pbEtagStore[etagKey] = newEtag;
+              }
+              resolve(data);
+            },
+            error: function(jqXHR, textStatus, errorThrown) {
+              if (jqXHR.status === 304) {
+                resolve(null);
+                return;
+              }
+              reject(jqXHR);
+            }
+          });
+        });
+        hideNetworkToast();
+        return result;
+      } catch (err) {
+        var retryable = err && (
+          err.readyState === 0 || err.statusText === 'abort' ||
+          err.statusText === 'canceled' || err.statusText === 'cancel' ||
+          err.statusText === 'error' || err.statusText === 'timeout'
+        );
+        if (retryable && i < PB_MASTER_RETRIES) {
+          var delay = 500 * Math.pow(2, i);
+          showNetworkToast('Slow connection, retrying… (' + (i + 1) + '/' + PB_MASTER_RETRIES + ')', 'warning', delay + 200);
+          await new Promise(function(r) { setTimeout(r, delay); });
+          continue;
+        }
+        throw err;
+      }
+    }
+  })();
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function fetchMasterContent_home(timestamp, context) {
+  context = context || getHomeRequestContext();
+  var tag = context.feedType ?? "0";
+  var etagKey = 'ajax_data_part_' + tag;
+  var headers = {};
+  if (_pbEtagStore[etagKey]) {
+    headers['If-None-Match'] = _pbEtagStore[etagKey];
+  }
+  return (async function() {
+    for (var i = 0; i <= PB_MASTER_RETRIES; i++) {
+      try {
+        var result = await new Promise(function(resolve, reject) {
+          $.ajax({
+            url: `${base_url}web/home/ajax_data_part`,
+            type: "post",
+            data: { timestamp, tag },
+            timeout: PB_HOME_TIMEOUT,
+            headers: headers,
+            dataType: "text",
+            success: function(data, textStatus, jqXHR) {
+              var newEtag = jqXHR.getResponseHeader('ETag');
+              if (newEtag) {
+                _pbEtagStore[etagKey] = newEtag;
+              }
+              resolve(data);
+            },
+            error: function(jqXHR, textStatus, errorThrown) {
+              if (jqXHR.status === 304) {
+                resolve('__PB_NOT_MODIFIED__');
+                return;
+              }
+              reject(jqXHR);
+            }
+          });
+        });
+        hideNetworkToast();
+        return result;
+      } catch (err) {
+        var retryable = err && (
+          err.readyState === 0 || err.statusText === 'abort' ||
+          err.statusText === 'canceled' || err.statusText === 'cancel' ||
+          err.statusText === 'error' || err.statusText === 'timeout'
+        );
+        if (retryable && i < PB_MASTER_RETRIES) {
+          var delay = 500 * Math.pow(2, i);
+          showNetworkToast('Slow connection, retrying… (' + (i + 1) + '/' + PB_MASTER_RETRIES + ')', 'warning', delay + 200);
+          await new Promise(function(r) { setTimeout(r, delay); });
+          continue;
+        }
+        throw err;
+      }
+    }
+  })();
+}
+
+function fetchFlatList(start = 1, context) {
+  context = context || getHomeRequestContext();
+  var tag = context.tagId ?? "0";
+  var playlist_id = context.playlistId || null;
+  return ajaxWithRetry({
+    url: `${base_url}web/home/getFlatListData`,
+    type: "post",
+    data: { start, tag, playlist_id },
+    timeout: PB_HOME_TIMEOUT,
+  }, PB_MASTER_RETRIES);
+}
+
+function shouldRetryFetch(response) {
+  //return (!response.nav_banner.status || !response.home_data.status) && homeDataCount === 1;
+}
+
+async function putCache(data, key, options, expiration, cacheTime) {
+  // Assume put_cache is a predefined function
+  return await put_cache(data, key, options, expiration, cacheTime);
+}
+
+async function renderContent(res) {
+  try {
+    // console.log( res.data.home_data.data,'renders');return;
+    // res.data.home_data.data.forEach(item => {
+    //   if (item.playlist_type === 'banner') {
+    //     renderBanners(item.list);
+    //   }
+    // });
+
+    await Promise.all([
+      // renderBanners(res.data.nav_banner.data.banners),
+      renderTrendingSections(res?.data?.home_data || []),
+      // renderGenres(res.data.nav_banner.data.genres),
+      // renderContentLanguages(res.data.nav_banner.data.content_languages)
+    ]);
+  } catch (err) {
+    //shimmer('hide');
+    console.error("Error rendering content:", err);
+  }
+}
+
+async function fetchRatingListAndUpdateCache(redirectToUrl, cache_data = null) {
+  const timestamp = cache_data?.last_updated || "0000000000";
+
+  try {
+    const response = await ajaxWithRetry({
+      url: base_url + "web/login_register/get_ratings",
+      type: "POST",
+      data: { timestamp },
+    });
+
+    const res = JSON.parse(response);
+    const last_updated =
+      res.last_updated > 0 ? res.last_updated : cache_data?.last_updated;
+
+    if (cache_data?.data) {
+      const updatedCacheData = syncCacheData(cache_data.data, res.data);
+      await put_cache(updatedCacheData, res.key, redirectToUrl, last_updated);
+    } else {
+      await put_cache(res.data, res.key, redirectToUrl, last_updated);
+    }
+  } catch (error) {
+    console.warn("Failed to fetch and update cache:", error);
+  }
+}
+
+function syncCacheData(cacheData, responseData) {
+  const newCacheData = { ...cacheData };
+  const newKeys = Object.keys(newCacheData).length;
+
+  if (responseData && responseData.length) {
+    responseData.forEach((item) => {
+      const exists = cacheData.some(
+        (c_item) => item.video_id === c_item.video_id
+      );
+      if (!exists) {
+        newCacheData[newKeys] = {
+          id: item.id,
+          show_id: item.show_id,
+          rating: item.rating,
+          last_updated: item.last_updated,
+          is_deleted: 0,
+          is_synced: 1,
+        };
+        newKeys += 1;
+      }
+    });
+  }
+
+  return newCacheData;
+}
+
+async function fetchFavouritesAndUpdateCache(
+  redirectToUrl,
+  cache_data = null,
+  type = 2
+) {
+  const timestamp = cache_data?.last_updated || "0000000000";
+
+  try {
+    const response = await ajaxWithRetry({
+      url: `${base_url}web/login_register/get_favourite_list`,
+      type: "post",
+      data: { timestamp, type },
+    });
+
+    const res = JSON.parse(response);
+    const last_updated =
+      res.last_updated > 0 ? res.last_updated : cache_data?.last_updated;
+
+    if (cache_data?.data) {
+      updateFavCacheData(cache_data, res.data);
+      await put_cache(cache_data.data, res.key, redirectToUrl, last_updated);
+    } else {
+      await put_cache(res.data, res.key, redirectToUrl, last_updated);
+    }
+  } catch (error) {
+    console.warn("Error fetching favourites:", error);
+  }
+}
+
+function updateFavCacheData(cache_data, newData) {
+  if (!newData) return;
+
+  let new_key = Object.keys(cache_data.data).length;
+
+  newData.forEach((item) => {
+    const exists = cache_data.data.some(
+      (c_item) => Number(item.show_id) == Number(c_item.show_id)
+    );
+    if (!exists) {
+      cache_data.data[new_key] = {
+        show_id: item.show_id,
+        enc_id: item.enc_id,
+        type: item.type,
+        poster_url: item.poster_url,
+        thumbnail: item.thumbnail,
+        still_live: item.still_live,
+        last_updated: item.last_updated,
+        is_deleted: 0,
+        is_synced: 1,
+      };
+      new_key += 1;
+    }
+  });
+}
+
+async function fetchDetailContentAndUpdateCache(id, cache_data = null) {
+  const cacheTime = 24 * 60 * 60 * 1000;
+  //shimmer('show');
+
+  try {
+    var staleDetail = getCachedDetailItem(cache_data, id);
+    const res = await ajaxWithRetry({
+      url: base_url + "web/dashboard/ajax_data_details",
+      type: "post",
+      data: { id },
+      timeout: 45000,
+    }, 2);
+    try {
+      const parsedRes = JSON.parse(res);
+      if (!parsedRes || !parsedRes.status || !parsedRes.data) {
+        if (staleDetail) {
+          await renderDetailContentData(staleDetail);
+        } else {
+          shimmer("hide");
+        }
+        return;
+      }
+      await putDetailCache(parsedRes.data, cache_data);
+      await renderDetailContentData(parsedRes.data);
+    } catch (err) {
+      //window.location.href = base_url + 'no-data';
+      console.warn("Error processing data:", err);
+      if (staleDetail) {
+        await renderDetailContentData(staleDetail);
+      } else {
+        shimmer("hide");
+      }
+    }
+  } catch (error) {
+    console.warn("AJAX request failed:", error.statusText, error);
+    var fallbackDetail = getCachedDetailItem(cache_data, id);
+    if (fallbackDetail) {
+      await renderDetailContentData(fallbackDetail);
+    } else {
+      shimmer("hide");
+    }
+  }
+}
+
+async function renderDetailContentData(detailData) {
+  title = detailData.title;
+  geners = detailData.genres;
+  showID = detailData.id;
+  rental = detailData.is_rented;
+  is_paid = detailData.is_paid ?? 0;
+  season = detailData.season;
+  poster = detailData.poster_url;
+  thumbnail = detailData.thumbnail;
+  description = detailData.description;
+  media_type = detailData.season?.[0]?.videos?.[0]?.media_type ?? detailData.type ?? 0;
+  skipSeason = detailData.skip_season;
+  var type_of = detailData.type ?? 0;
+  const renderTasks = [
+    renderBanners_data(detailData),
+    renderrelated_data(detailData),
+  ];
+
+  if (
+    ((type_of == 0 && skipSeason != 1) || (type_of == 1 && season[0]?.videos?.length >= 1)) &&
+    season &&
+    season.length > 0
+  ) {
+    $("#episode_season").addClass("banner-bottom-sec");
+    $("#related_details").removeClass("banner-bottom-sec");
+    renderTasks.push(episode_dt_data(detailData));
+  } else {
+    $("#episode_season").removeClass("banner-bottom-sec");
+    $("#related_details").addClass("banner-bottom-sec");
+  }
+
+  await Promise.all(renderTasks);
+  shimmer("hide");
+}
+
+function getCachedDetailItem(cacheData, id) {
+  if (!cacheData || !cacheData.data || !id) return null;
+  for (var i = 0; i < cacheData.data.length; i++) {
+    if (cacheData.data[i] && String(cacheData.data[i].id) === String(id)) {
+      return cacheData.data[i];
+    }
+  }
+  return null;
+}
+
+async function putDetailCache(res, cachedData = null) {
+  try {
+    const cache = await caches.open("appCache");
+    var cacheExpiration = Date.now() + 24 * 60 * 60 * 1000;
+    res.expirationTime = cacheExpiration;
+    var newData = [];
+    newData.push(res);
+    if (cachedData && cachedData.data) {
+      var replaced = false;
+      for (var i = 0; i < cachedData.data.length; i++) {
+        if (cachedData.data[i] && String(cachedData.data[i].id) === String(res.id)) {
+          cachedData.data[i] = res;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        cachedData.data.push(res);
+      }
+      newData = cachedData.data;
+    }
+    cachedData = {
+      data: newData,
+      last_updated: 0,
+      cacheExpiration: 0,
+    };
+    var newkey = base_url + "contentDetail";
+    await cache.put(newkey, new Response(JSON.stringify(cachedData)));
+  } catch (error) {
+    console.warn("Error updating cache:", error);
+  }
+}
+
+async function manageContentDetail(id) {
+  var cacheData = await fetchCacheData("contentDetail");
+  console.log("cacheData", cacheData);
+  var notFound = true;
+  var time = Date.now();
+  var keyToDelete = -1;
+  if (cacheData) {
+    cacheData.data.forEach((item, key) => {
+      if (item.id == id) {
+        if (time >= item.expirationTime) {
+          notFound = true;
+        } else {
+          notFound = false;
+        }
+      }
+    });
+    if (notFound) {
+      fetchDetailContentAndUpdateCache(id, cacheData);
+    } else {
+      for (var itemKey = 0; itemKey < cacheData.data.length; itemKey++) {
+        var item = cacheData.data[itemKey];
+        if (item.id == id) {
+          await renderDetailContentData(item);
+          break;
+        }
+      }
+    }
+  } else {
+    fetchDetailContentAndUpdateCache(id, null);
+  }
+}
+
+async function put_cache(
+  data,
+  key,
+  redirectToUrl = null,
+  last_updated = null,
+  cacheTime = 30 * 24 * 60 * 60 * 1000
+) {
+  if (!key) {
+    return;
+  }
+  try {
+    const cache = await caches.open("appCache");
+    var cacheExpirationTime = Date.now() + cacheTime;
+    cachedData = {
+      data: data,
+      last_updated: last_updated,
+      cacheExpiration: cacheExpirationTime,
+    };
+    var newkey = base_url + key;
+    await cache.put(newkey, new Response(JSON.stringify(cachedData)));
+    if (redirectToUrl != null) {
+      window.location.href = redirectToUrl;
+    }
+  } catch (error) {
+    console.warn("Error updating cache:", error);
+  }
+}
+
+function get_unsynced_data(data) {
+  var unsyncedData = Array();
+  if (data) {
+    data.forEach((item, key) => {
+      if (item.is_synced != 1) {
+        newobj = item;
+        newobj.key = key;
+        unsyncedData.push(newobj);
+      }
+    });
+  }
+  return unsyncedData;
+}
+
+async function fetchCacheData(key) {
+  try {
+    var cache = await caches.open("appCache");
+    var newkey = base_url + key;
+    var cachedResponse = await cache.match(newkey);
+    var matchedKey = newkey;
+    if (!cachedResponse) {
+      cachedResponse = await cache.match(key);
+      matchedKey = key;
+    }
+    if (cachedResponse) {
+      try {
+        var rawText = await cachedResponse.clone().text();
+        if (!rawText || !rawText.trim()) {
+          await cache.delete(matchedKey);
+          return "";
+        }
+
+        var cachedData = JSON.parse(rawText);
+        if (cachedData === null || typeof cachedData !== "object") {
+          await cache.delete(matchedKey);
+          return "";
+        }
+
+        return cachedData;
+      } catch (parseErr) {
+        await cache.delete(matchedKey);
+        console.warn("Invalid cache data removed for key:", matchedKey, parseErr);
+        return "";
+      }
+    } else {
+      return "";
+    }
+  } catch (err) {
+    console.warn("Error fetching cache data:", err);
+    return "";
+  }
+}
+
+async function update_cache(cachekey, show_id, data = null, activity = 1) {
+  try {
+    var newkey = base_url + cachekey;
+    var cache = await caches.open("appCache");
+
+    // Retrieve the existing data from the cache
+    var cachedResponse = await cache.match(newkey);
+    if (cachedResponse) {
+      var cachedData = await cachedResponse.json();
+      var objArray = cachedData.data;
+      var new_data = true;
+      cachedData.data.forEach((value, key) => {
+        if (value != null) {
+          if (
+            value.video_id != show_id &&
+            data &&
+            value.show_id == data.show_id
+          ) {
+            cachedData.data[key].is_deleted = 1;
+            cachedData.data[key].is_synced = 0;
+          }
+          if (value.video_id == show_id) {
+            if (activity == 3) {
+              if (value.is_synced == 0 && value.last_updated == 0) {
+                cachedData.data = deleteAndReindex(cachedData.data, key);
+              } else {
+                cachedData.data[key].is_deleted = 1;
+                cachedData.data[key].is_synced = 0;
+              }
+            } else {
+              cachedData.data[key].paused_at = data.crTime;
+              cachedData.data[key].is_deleted = 0;
+              cachedData.data[key].is_synced = 0;
+              cachedData.data[key].updated_at = Date.now();
+              if (data.lastAd && data.lastAd != null) {
+                cachedData.data[key].lastAd = data.lastAd;
+              }
+            }
+            new_data = false;
+          }
+        }
+      });
+      if (new_data && data != null) {
+        var new_key = Object.keys(cachedData.data).length;
+        var new_cache = {
+          id: "0",
+          slang: data.slang,
+          alang: data.alang,
+          s_No: data.s_No,
+          ep_No: data.ep_No,
+          show_id: data.show_id,
+          title: data.title,
+          poster_url: data.poster_url,
+          encrypted_id: data.encrypted_id,
+          video_id: video_id,
+          is_synced: 0,
+          last_updated: 0,
+          paused_at: data.crTime,
+          video_duration: data.dur,
+          is_deleted: 0,
+          updated_at: data.updated_at ?? Date.now(),
+          lastAd: data.lastAd ?? null,
+          skip_season: data.skip_season ?? 0,
+        };
+        cachedData.data[new_key] = new_cache;
+      }
+      cachedData.cacheExpiration = 0;
+      await cache.put(newkey, new Response(JSON.stringify(cachedData)));
+    } else {
+      var cachedata = [];
+      var new_cache = {
+        id: "0",
+        slang: data.slang,
+        alang: data.alang,
+        s_No: data.s_No,
+        ep_No: data.ep_No,
+        show_id: data.show_id,
+        title: data.title,
+        poster_url: data.poster_url,
+        encrypted_id: data.encrypted_id,
+        video_id: video_id,
+        is_synced: 0,
+        last_updated: 0,
+        paused_at: data.crTime,
+        video_duration: data.dur,
+        updated_at: data.updated_at ?? Date.now(),
+        lastAd: data.lastAd ?? null,
+        is_deleted: 0,
+        skip_season: data.skip_season ?? 0,
+      };
+      cachedata.push(new_cache);
+      put_cache(cachedata, cachekey, null, 0);
+    }
+  } catch (error) {
+    console.warn("Error updating specific data for key:", error);
+  }
+}
+
+function updateWatchlistCache(cachekey, data = null, activity = 1) {
+  //console.log("data_to_be_cache",data);
+  return new Promise(async (resolve, reject) => {
+    try {
+      var cache = await caches.open("appCache");
+      var newkey = base_url + cachekey;
+      var cachedResponse = await cache.match(newkey);
+
+      if (cachedResponse) {
+        var cachedData = await cachedResponse.json();
+        var new_data = true;
+        cachedData.data.forEach((value, key) => {
+          if (value != null && value.show_id == data.show_id) {
+            if (activity == 3) {
+              if (value.is_synced == 0 && value.last_updated == 0) {
+                cachedData.data = deleteAndReindex(cachedData.data, key);
+              } else {
+                cachedData.data[key].is_deleted = 1;
+                cachedData.data[key].is_synced = 0;
+                cachedData.data[key].updated_at = Date.now();
+              }
+            } else {
+              cachedData.data[key].is_deleted = 0;
+              cachedData.data[key].is_synced = 0;
+              cachedData.data[key].updated_at = Date.now();
+            }
+            new_data = false;
+          }
+        });
+        if (new_data && data != null && activity == 1) {
+          var new_key = Object.keys(cachedData.data).length;
+          var new_cache = {
+            id: "0",
+            show_id: data.show_id,
+            enc_show_id: data.enc_show_id,
+            title: data.title,
+            genres: data.genres,
+            is_paid: data.is_paid,
+            owned_by: data.owned_by,
+            is_rented: data.is_rented,
+            plans: data.plans,
+            poster_url: data.poster_url,
+            thumbnail_url: data.thumbnail,
+            description: data.description,
+            media_type: data.media_type,
+            category_type: data.category_type ?? 0,
+            is_synced: 0,
+            last_updated: 0,
+            is_deleted: 0,
+            updated_at: data.updated_at ?? Date.now(),
+          };
+          cachedData.data[new_key] = new_cache;
+        }
+        var newkey = base_url + cachekey;
+        //console.log("cachedData-if", cachedData);
+        await cache.put(newkey, new Response(JSON.stringify(cachedData)));
+        resolve(cachedData);
+      } else if (activity == 1) {
+        var new_cache = [
+          {
+            id: "0",
+            show_id: data.show_id,
+            enc_show_id: data.enc_show_id,
+            title: data.title,
+            genres: data.genres,
+            is_paid: data.is_paid,
+            owned_by: data.owned_by,
+            is_rented: data.is_rented,
+            plans: data.plans,
+            poster_url: data.poster_url,
+            thumbnail_url: data.thumbnail,
+            description: data.description,
+            media_type: data.media_type,
+            category_type: data.category_type ?? 0,
+            is_synced: 0,
+            last_updated: 0,
+            is_deleted: 0,
+            updated_at: data.updated_at ?? Date.now(),
+          },
+        ];
+
+        //console.log("cachedData-else", new_cache);
+        await put_cache(new_cache, cachekey, null, 0);
+        resolve(new_cache);
+      }
+    } catch (error) {
+      console.warn("Error updating specific data for key:", error);
+      reject(error);
+    }
+  });
+}
+
+async function updateRatingCache(cachekey, data = null, activity = 1) {
+  try {
+    var cache = await caches.open("appCache");
+
+    // Retrieve the existing data from the cache
+    var newkey = base_url + cachekey;
+    var cachedResponse = await cache.match(newkey);
+    if (cachedResponse) {
+      var cachedData = await cachedResponse.json();
+      var objArray = cachedData.data;
+      var new_data = true;
+      cachedData.data.forEach((value, key) => {
+        if (value != null) {
+          if (value.show_id == data.show_id) {
+            if (activity == 3) {
+              cachedData.data[key].rating = "";
+              if (value.is_synced == 0 && value.last_updated == 0) {
+                cachedData.data = deleteAndReindex(cachedData.data, key);
+              } else {
+                cachedData.data[key].is_deleted = 1;
+                cachedData.data[key].is_synced = 0;
+              }
+            } else {
+              cachedData.data[key].rating = data.rating;
+              cachedData.data[key].is_deleted = 0;
+              cachedData.data[key].is_synced = 0;
+            }
+            new_data = false;
+          }
+        }
+      });
+      if (new_data && data != null) {
+        var new_key = Object.keys(cachedData.data).length;
+        var new_cache = {
+          id: "0",
+          show_id: data.show_id,
+          rating: data.rating,
+          is_synced: 0,
+          last_updated: 0,
+          is_deleted: 0,
+          title: data.title ?? "radio",
+        };
+        cachedData.data[new_key] = new_cache;
+      }
+      var newkey = base_url + cachekey;
+      await cache.put(newkey, new Response(JSON.stringify(cachedData)));
+    } else {
+      var cachedata = [];
+      var new_cache = {
+        id: "0",
+        show_id: data.show_id,
+        rating: data.rating,
+        is_synced: 0,
+        last_updated: 0,
+        is_deleted: 0,
+        title: data.title ?? "radio",
+      };
+      cachedata.push(new_cache);
+      put_cache(cachedata, cachekey, null, 0);
+    }
+  } catch (error) {
+    console.warn("Error updating specific data for key:", error);
+  }
+}
+
+async function updateFavouriteCache(cachekey, data = null, activity = 1) {
+  try {
+    var cache = await caches.open("appCache");
+
+    // Retrieve the existing data from the cache
+    var newkey = base_url + cachekey;
+    var cachedResponse = await cache.match(newkey);
+    if (cachedResponse) {
+      var cachedData = await cachedResponse.json();
+      var objArray = cachedData.data;
+      var new_data = true;
+      cachedData.data.forEach((value, key) => {
+        if (value != null) {
+          if (value.show_id == data.show_id) {
+            if (activity == 3) {
+              if (value.is_synced == 0 && value.last_updated == 0) {
+                cachedData.data = deleteAndReindex(cachedData.data, key);
+              } else {
+                cachedData.data[key].is_deleted = 1;
+                cachedData.data[key].is_synced = 0;
+              }
+            } else {
+              cachedData.data[key].is_deleted = 0;
+              cachedData.data[key].is_synced = 0;
+            }
+            new_data = false;
+          }
+        }
+      });
+      if (new_data && data != null) {
+        var new_key = Object.keys(cachedData.data).length;
+        var new_cache = {
+          show_id: data.show_id,
+          id: data.channel_id,
+          channel_id: data.channel_id,
+          enc_id: data.enc_id,
+          thumbnail: data.thumbnail,
+          poster_url: data.poster_url,
+          still_live: data.still_live,
+          show_id: data.show_id,
+          type: data.type,
+          is_synced: 0,
+          last_updated: 0,
+          is_deleted: 0,
+          title: data.title ?? "channel",
+        };
+        cachedData.data[new_key] = new_cache;
+      }
+      var newkey = base_url + cachekey;
+      await cache.put(newkey, new Response(JSON.stringify(cachedData)));
+    } else {
+      var cachedata = [];
+      var new_cache = {
+        show_id: data.show_id,
+        id: data.channel_id,
+        channel_id: data.channel_id,
+        enc_id: data.enc_id,
+        thumbnail: data.thumbnail,
+        poster_url: data.poster_url,
+        still_live: data.still_live,
+        show_id: data.show_id,
+        type: data.type,
+        is_synced: 0,
+        last_updated: 0,
+        is_deleted: 0,
+        title: data.title ?? "channel",
+      };
+      cachedata.push(new_cache);
+      put_cache(cachedata, cachekey, null, 0);
+    }
+  } catch (error) {
+    console.warn("Error updating specific data for key:", error);
+  }
+}
+
+async function update_bulk_cache(key, unsyncedData, last_updated) {
+  var cache = await caches.open("appCache");
+  var newkey = base_url + key;
+  var cachedResponse = await cache.match(newkey);
+  if (cachedResponse) {
+    var cachedData = await cachedResponse.json();
+    if (cachedData) {
+      unsyncedData.forEach((value, key) => {
+        if (value) {
+          if (
+            cachedData.data[value.key] &&
+            cachedData.data[value.key] != null &&
+            cachedData.data[value.key].is_deleted != 1 &&
+            cachedData.data[value.key].is_synced == 0
+          ) {
+            cachedData.data[value.key].is_synced = 1;
+            cachedData.data[value.key].last_updated = last_updated;
+          }
+        }
+      });
+      unsyncedData.forEach((value, key) => {
+        if (value) {
+          if (value.is_deleted == 1) {
+            cachedData.data = deleteAndReindex(cachedData.data, value.key);
+          }
+        }
+      });
+      var newkey = base_url + key;
+      await cache.put(newkey, new Response(JSON.stringify(cachedData)));
+    }
+  }
+}
+
+async function removeCacheData(profilekey, video_id, callback = null) {
+  try {
+    var cache = await caches.open("appCache");
+    var newkey = base_url + profilekey;
+    var cachedResponse = await cache.match(newkey);
+    if (cachedResponse) {
+      var cachedData = await cachedResponse.json();
+      if (video_id != "all") {
+        cachedData.data.forEach((value, key) => {
+          if (value != null) {
+            if (value.video_id == video_id) {
+              cachedData.data[key].is_deleted = 1;
+              cachedData.data[key].updated_at = Date.now();
+            }
+          }
+        });
+        var newkey = base_url + profilekey;
+        await cache.put(newkey, new Response(JSON.stringify(cachedData)));
+        if (callback != null) {
+          callback(cachedData.data);
+        }
+      } else {
+        var newkey = base_url + profilekey;
+        await cache.delete(newkey);
+      }
+    }
+  } catch (err) {
+    console.warn("Error :", err);
+  }
+}
+
+function deleteAndReindex(obj, keyToDelete) {
+  let newObj = [];
+  obj.forEach((item, key) => {
+    if (key != keyToDelete) {
+      newObj.push(item);
+    }
+  });
+  return newObj;
+}
+
+// ── Consolidated Home Content Initialization ──────────────────────────────────
+// Replaces duplicate cache-check logic previously in footer.php, dashboard.php, and index_new2.php
+// Uses write-through pattern: never delete cache before fetch, only overwrite on success
+async function initHomeContent(options) {
+  options = options || {};
+  var feedType = options.feedType || localStorage.getItem('feedType') || '0';
+  var forceRefresh = options.forceRefresh || false;
+  var skipRender = options.skipRender || false;
+  var onEmpty = options.onEmpty || null;
+  var onRender = options.onRender || null;
+  var onError = options.onError || null;
+
+  var currentUrl = window.location.href;
+  var currentUrlObj = new URL(currentUrl);
+  var normalizedBaseUrl = base_url.replace(/\/+$/, '');
+  var normalizedCurrentUrl = (currentUrlObj.origin + currentUrlObj.pathname).replace(/\/+$/, '');
+  var isHomeContentPage = normalizedCurrentUrl == normalizedBaseUrl
+    || currentUrl.indexOf('/categories') !== -1
+    || currentUrl.indexOf('/collection') !== -1
+    || currentUrl.indexOf('/collections') !== -1
+    || currentUrl.indexOf('/partner') !== -1
+    || currentUrl.indexOf('/dashboard-details?category_id') !== -1;
+
+  if (!isHomeContentPage && !forceRefresh) {
+    return null;
+  }
+
+  var pathname = currentUrlObj.pathname;
+  var lastSegment = pathname.split("/").filter(Boolean).pop();
+
+  var homeKey = (typeof getHomeContentCacheKey === 'function') ? getHomeContentCacheKey() : ('masterContent-' + feedType);
+
+  try {
+    var cache_data = (typeof getMasterContentCacheData === 'function')
+      ? await getMasterContentCacheData()
+      : await fetchCacheData('masterContent-' + feedType);
+
+    var hasUsableCache = (typeof hasUsableMasterContentCache === 'function')
+      ? hasUsableMasterContentCache(cache_data)
+      : !!(cache_data && cache_data.data);
+
+    // If cache has structure but no usable content, mark as unusable but DON'T delete yet
+    if (cache_data && cache_data.data && !hasUsableCache) {
+      cache_data = null;
+    }
+
+    if (hasUsableCache && !forceRefresh) {
+      var currentTime = Date.now();
+
+      // Render stale data immediately
+      if (!skipRender && lastSegment != 'content-detail') {
+        if (onRender) {
+          await onRender(cache_data);
+        } else if (typeof handleCachedData === 'function') {
+          await handleCachedData(cache_data).catch(function () {
+            shimmer('hide');
+          });
+        }
+      }
+
+      if (currentTime > cache_data.cacheExpiration) {
+        // Write-through: fetch new data in background, overwrite cache only on success
+        // Do NOT delete the existing cache first
+        fetchMasterContentAndUpdateCache(null, null).catch(function() {
+          // On failure, existing cache remains intact — no data loss
+          console.warn('Background refresh failed, stale cache preserved.');
+        });
+      }
+
+      return cache_data;
+    } else {
+      // No usable cache — must fetch fresh
+      shimmer('show');
+      var fresh = await fetchMasterContentAndUpdateCache(null, null);
+
+      if (!skipRender && lastSegment != 'content-detail') {
+        if (fresh && fresh._emptyResponse) {
+          if (onEmpty) {
+            onEmpty();
+          } else if (typeof no_datas === 'function') {
+            $('#trending').html(no_datas());
+          }
+          shimmer('hide');
+        } else if (fresh) {
+          if (onRender) {
+            await onRender(fresh);
+          } else if (typeof handleCachedData === 'function') {
+            await handleCachedData(fresh);
+          }
+        } else {
+          shimmer('hide');
+        }
+      }
+
+      return fresh;
+    }
+  } catch (error) {
+    console.warn('initHomeContent error:', error);
+    shimmer('hide');
+    if (onError) onError(error);
+    return null;
+  }
+}
+
+// ── Consolidated Feed Reload (for tab/tag switching) ──────────────────────────
+// Write-through pattern: show stale, fetch new, overwrite only on success
+async function reloadHomeFeed(options) {
+  options = options || {};
+  var onEmpty = options.onEmpty || null;
+  var onRender = options.onRender || null;
+
+  var homeKey = (typeof getHomeContentCacheKey === 'function') ? getHomeContentCacheKey() : ('masterContent-' + (localStorage.getItem('feedType') || '0'));
+  var legacyHomeKey = 'masterContent-' + (localStorage.getItem('feedType') || '0');
+
+  try {
+    var cache_data = (typeof getPartialMasterContentCache === 'function')
+      ? await getPartialMasterContentCache()
+      : await fetchCacheData(legacyHomeKey);
+
+    var hasUsableCache = (typeof hasUsableMasterContentCache === 'function')
+      ? hasUsableMasterContentCache(cache_data)
+      : !!(cache_data && cache_data.data);
+
+    if (hasUsableCache) {
+      var now = Date.now();
+      if (now > cache_data.cacheExpiration) {
+        // Show stale data immediately
+        if (onRender) {
+          await onRender(cache_data);
+        } else if (typeof handleCachedData === 'function') {
+          await handleCachedData(cache_data);
+        }
+        // Write-through: background refresh without deleting existing cache
+        fetchMasterContentAndUpdateCache(null, null).catch(function() {
+          console.warn('Background refresh failed during reload, stale cache preserved.');
+        });
+      } else {
+        // Cache still fresh — just render
+        if (onRender) {
+          await onRender(cache_data);
+        } else if (typeof handleCachedData === 'function') {
+          await handleCachedData(cache_data);
+        }
+      }
+      return cache_data;
+    } else {
+      // No cache — fetch fresh
+      var fresh = await fetchMasterContentAndUpdateCache(null, null, null, null, 1);
+      if (fresh && fresh._emptyResponse) {
+        if (onEmpty) {
+          onEmpty();
+        } else if (typeof no_datas === 'function') {
+          $('#trending').html(no_datas());
+        }
+        shimmer('hide');
+      } else if (fresh) {
+        if (onRender) {
+          await onRender(fresh);
+        } else if (typeof handleCachedData === 'function') {
+          await handleCachedData(fresh);
+        }
+      } else {
+        shimmer('hide');
+      }
+      return fresh;
+    }
+  } catch (error) {
+    console.warn('reloadHomeFeed error:', error);
+    shimmer('hide');
+    return null;
+  }
+}
+
+firebase_config = {
+  apiKey: "AIzaSyD0pdwmNp9jxKSKyvixatR5f0g3iloqlRE",
+  authDomain: "pb-ott.firebaseapp.com",
+  databaseURL:
+    "https://pb-ott-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "pb-ott",
+  storageBucket: "pb-ott.appspot.com",
+  messagingSenderId: "355785400245",
+  appId: "1:355785400245:web:b6fbc7db0c66bb639a83fc",
+  measurementId: "G-22QRTWPNRE",
+};
+
+// function shimmer(action = "show") {
+//   if (action === "show") {
+//     $("#data-section, #detail_banner, #episode_season, #related_details")
+//       .stop(true, true)
+//       .fadeOut(300); // fade out smoothly
+
+//     $("#shimmer-section").stop(true, true).fadeIn(300); // fade in shimmer
+//   } else {
+//     $("#shimmer-section").stop(true, true).fadeOut(300); // fade out shimmer
+
+//     $("#data-section, #detail_banner, #episode_season, #related_details")
+//       .stop(true, true)
+//       .fadeIn(300); // fade in content
+//   }
+// }
+
+function shimmer(action = "show") {
+  if (action === "show") {
+    // Use opacity (not display:none) so #data-section stays in the layout.
+    // This keeps page scroll height intact — user can scroll to content
+    // that is being rendered below the fold even while shimmer is visible.
+    $("#data-section, #detail_banner, #episode_season, #related_details")
+      .stop(true, true)
+      .css({ opacity: 0, pointerEvents: "none", transition: "opacity 0.1s" });
+    $("#shimmer-section")
+      .stop(true, true)
+      .css({ display: "block", opacity: 0 })
+      .animate({ opacity: 1 }, 300);
+  } else {
+    // Show content immediately — no 1-second fade-in delay
+    $("#data-section, #detail_banner, #episode_season, #related_details")
+      .stop(true, true)
+      .css({ transition: "opacity 0.3s", opacity: 1, pointerEvents: "auto" });
+    $("#shimmer-section")
+      .stop(true, true)
+      .animate({ opacity: 0 }, 150, function () {
+        $(this).css("display", "none");
+      });
+  }
+}
+
+
+/////////////////////////////////// wavesTube ///////////////////////////////
+if (web_module == "wavestube") {
+
+
+}

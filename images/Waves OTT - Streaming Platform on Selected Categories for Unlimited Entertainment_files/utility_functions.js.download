@@ -1,0 +1,40 @@
+function applyRowStyles() {
+    // this function manages hover functionality on card (without this partially card goes out of frame)
+
+    const container = document.querySelector('.pb_wl_card');
+
+    if (!container) {
+        // console.error('Container not found');
+        return;
+    }
+
+    const items = container.querySelectorAll('.pb_card_details');
+
+    if (items.length === 0) {
+       // console.error('No items found');
+        return;
+    }
+
+    const itemWidth = items[0].offsetWidth;
+    const marginRight = parseFloat(getComputedStyle(items[0]).marginRight) || 0;
+    const itemsPerRow = Math.floor(container.offsetWidth / (itemWidth + marginRight));
+
+    if (itemsPerRow <= 0) {
+       // console.error('Invalid number of items per row');
+        return;
+    }
+
+    items.forEach((item, index) => {
+        item.classList.remove('first-in-row', 'last-in-row');
+
+        if (index % itemsPerRow === 0) {
+            item.classList.add('first-in-row');
+        }
+
+        if ((index + 1) % itemsPerRow === 0) {
+            item.classList.add('last-in-row');
+        }
+    });
+}
+
+window.addEventListener('resize', applyRowStyles);

@@ -1,0 +1,166 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+import { getAnalytics, logEvent } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-analytics.js";
+import { getMessaging, getToken, isSupported } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
+import { getInstallations, deleteInstallations } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-installations.js";
+
+if (typeof firebase_config === "undefined") {
+  console.error("firebase_config is not defined. Please define it before loading this script.");
+}
+
+const firebaseConfig = firebase_config;
+const app = initializeApp(firebaseConfig);
+const analytics = getAnalytics(app);
+
+let resolved_base_url = "";
+
+if (typeof window !== "undefined") {
+  window.addEventListener("message", (event) => {
+    if (event?.data?.base_url) {
+      resolved_base_url = event.data.base_url;
+    }
+  });
+}
+
+async function requestNotificationPermission() {
+  try {
+    const permission = await Notification.requestPermission();
+    return permission === "granted";
+  } catch (error) {
+    console.error("Notification permission error:", error);
+    return false;
+  }
+}
+
+async function initializeMessaging() {
+  try {
+    const supported = await isSupported();
+    if (!supported) {
+      console.warn("Firebase messaging is not supported in this browser.");
+      return null;
+    }
+
+    const messaging = getMessaging(app);
+    let currentToken = null;
+
+    if (typeof is_login !== "undefined" && is_login === "NO") {
+      const registration = await navigator.serviceWorker.ready;
+
+      currentToken = await getToken(messaging, {
+        serviceWorkerRegistration: registration,
+        vapidKey:
+          "BMjgSvqnovvmavmVvQsO_TZ0-ICwhEjyl5N7LBD1owGF23s6NmTT40jFuANBh7DZ-3JkiU6m0oQzs-fJdoNWS1M",
+      });
+    }
+
+    return currentToken;
+  } catch (err) {
+    console.error("Error initializing Firebase Messaging:", err);
+    return null;
+  }
+}
+
+function saveMessagingToken(system_id) {
+  if (!system_id) {
+    return;
+  }
+
+  localStorage.setItem("pb_fbStamp", system_id);
+
+  const base = resolved_base_url || (typeof base_url !== "undefined" ? base_url : "");
+  const save_token_url = `${base}web/home/generate_visitor_id`;
+
+  $.ajax({
+    type: "POST",
+    url: save_token_url,
+    data: { system_id },
+    dataType: "json",
+    timeout: 5000,
+    success: function (data) {
+      console.log("Token saved:", data);
+    },
+    error: function (xhr, status, error) {
+      console.error("Token save failed:", error);
+    },
+  });
+}
+
+async function initializeFirebaseNotifications(promptUser) {
+  if (!("Notification" in window)) {
+    return false;
+  }
+
+  let permissionGranted = Notification.permission === "granted";
+
+  if (!permissionGranted && promptUser) {
+    permissionGranted = await requestNotificationPermission();
+  }
+
+  if (!permissionGranted) {
+    return false;
+  }
+
+  const system_id = await initializeMessaging();
+  saveMessagingToken(system_id);
+  return !!system_id;
+}
+
+function logCustomRegistrationEvent(isMobileSignUp, source, eventkey) {
+  var params = {
+    method: isMobileSignUp ? "mobile_signup" : "email_signup",
+    source: source,
+  };
+
+  if (eventkey === "registration_error") {
+    params.error = source;
+    params.source = "onboarding_flow";
+  }
+
+  logEvent(analytics, eventkey, params);
+  console.log("Logged Firebase event:", params);
+}
+
+async function getBrowserInfo() {
+  const userAgent = navigator.userAgent;
+  let browserName = "Unknown", version = "Unknown";
+
+  if (userAgent.includes("OPR/")) {
+    browserName = "Opera";
+    version = userAgent.split("OPR/")[1]?.split(" ")[0];
+  } else if (userAgent.includes("Chrome") && userAgent.includes("Safari")) {
+    browserName = "Google Chrome";
+    version = userAgent.split("Chrome/")[1]?.split(" ")[0];
+  } else if (userAgent.includes("Firefox")) {
+    browserName = "Mozilla Firefox";
+    version = userAgent.split("Firefox/")[1];
+  } else if (userAgent.includes("Safari") && !userAgent.includes("Chrome")) {
+    browserName = "Apple Safari";
+    version = userAgent.split("Version/")[1]?.split(" ")[0];
+  } else if (userAgent.includes("Edg/")) {
+    browserName = "Microsoft Edge";
+    version = userAgent.split("Edg/")[1];
+  } else if (userAgent.includes("Trident")) {
+    browserName = "Internet Explorer";
+    version = userAgent.split("rv:")[1]?.split(")")[0];
+  }
+
+  return `${browserName} (${version})`;
+}
+
+function deleteFirebaseInstallation() {
+  try {
+    const installations = getInstallations(app);
+    return deleteInstallations(installations);
+  } catch (err) {
+    console.warn("Firebase installation deletion failed:", err);
+    return Promise.resolve();
+  }
+}
+
+window.pbRequestNotificationPermission = function () {
+  return initializeFirebaseNotifications(true);
+};
+window.deleteFirebaseInstallation = deleteFirebaseInstallation;
+window.logCustomRegistrationEvent = logCustomRegistrationEvent;
+window.getBrowserInfo = getBrowserInfo;
+
+initializeFirebaseNotifications(false);
